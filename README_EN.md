@@ -39,7 +39,7 @@ Configure `wifi` separately. Choose the Flash size and board according to your h
 |---|---|---|
 | `id` | automatic | Identifier for access from other components |
 | `filesystem` | SPIFFS for ESP-IDF | Arduino: must be `littlefs`, `spiffs`, or `ffat` (`fat` is an alias); ESP-IDF: `spiffs` only |
-| `disk_kilobytes` | not set | Partition size in KiB, minimum 4, rounded up to 4096 bytes |
+| `disk_kilobytes` | not set | Partition size in KiB, minimum 4, rounded up to 4096 bytes; if the layout changes on a flashed device, update the partition table (see below) |
 | `web_style` | `small` | `small` = compact; `esphome` = styled like ESPHome |
 | `format_button` | `false` | Enable the button and POST `/files/format`; only for an empty or unmounted disk |
 | `storage_icon` | `false` | Built-in blue SVG folder icon |
@@ -84,11 +84,97 @@ The component does not declare a minimum ESPHome version, and the exact validate
 
 ## Flash partitions and formatting
 
-Flash size is taken from the ESPHome configuration (`esp32.flash_size`); HTTPFS does not detect it from the physical chip. When `disk_kilobytes` is set, the component registers a partition via `esp32.add_partition`; the automatically created partition is always named `httpfs`, and the subtype depends on the file system: `httpfs,data,spiffs` (0x82), `httpfs,data,fat` (0x81), `httpfs,data,littlefs` (0x83). The same label is passed to the driver through `HTTPFS_PARTITION_LABEL`. For existing SPIFFS devices, the partition layout is not changed. The size is rounded to 4 KiB. Two OTA application partitions are taken into account; the actual application size depends on the final partition table. For 500 KiB, the expected partition size is `0x7D000` (512000 bytes); the usable file system capacity is smaller.
+Flash size is taken from the ESPHome configuration (`esp32.flash_size`); HTTPFS does not detect it from the physical chip. When `disk_kilobytes` is set, the component registers a partition via `esp32.add_partition`; the automatically created partition is always named `httpfs`, and the subtype depends on the file system: `httpfs,data,spiffs` (0x82), `httpfs,data,fat` (0x81), `httpfs,data,littlefs` (0x83). The same label is passed to the driver through `HTTPFS_PARTITION_LABEL`. For existing SPIFFS devices, the `httpfs` partition label is retained; changing its size may change the layout. The size is rounded to 4 KiB. Two OTA application partitions are taken into account; the actual application size depends on the final partition table. For 500 KiB, the expected partition size is `0x7D000` (512000 bytes); the usable file system capacity is smaller.
 
 During the build, the final `partitions.csv` and the sizes of the application and storage partitions are reported. If you use your own `esp32.partitions`, do not also set `disk_kilobytes`. Without this parameter, the existing partitions are used; verify compatibility of the partition label and the file system. An older local `partitions.csv` in the component directory is still supported as an additional build file, but its effect must be verified against the final generated partition table.
 
-**Changing the partition table must be verified and flashed over USB.** A normal OTA update does not guarantee that the partition table will be updated. Save your data beforehand. Automatic formatting is not performed on mount failure. Check `storage_ready()`.
+**Changing the storage size (`httpfs.disk_kilobytes`) on an already flashed device requires updating the Flash partition table** if the actual layout changes. A regular OTA firmware upload writes the application, not the new partition table. Formatting the file system does not change the partition size either. Use ESPHome's standard OTA partition table update procedure (ESPHome 2026.5.0 or later), or perform a full flash over USB/UART.
+
+### Resizing the disk over OTA
+
+The procedure is documented in [ESPHome: Updating the partition table on ESP32](https://esphome.io/components/ota/esphome/#updating-the-partition-table-on-esp32). Run the following commands in a terminal with the ESPHome CLI, from the device configuration directory. Replace `your_device.yaml` with your own YAML file name. If you normally use ESPHome Device Builder in Home Assistant, use the CLI in an environment that can access the same configuration, `secrets.yaml`, external components, and the device's local network. For example, install the same ESPHome version on a computer and copy the configuration with all its dependencies there. The regular Install → Wirelessly action alone does not write the partition table.
+
+> [!WARNING]
+> Before changing the layout, download all necessary HTTPFS files and back up the device configuration and secrets. Changing partition sizes and addresses can destroy data or make it inaccessible; in particular, moving NVS may invalidate saved settings and Wi-Fi credentials. Ensure a stable power supply and access to USB/UART recovery. Do not disconnect power or reset the ESP32 while writing the partition table. Stop HTTPFS write operations during the migration and do not rely on the old file system being preserved.
+
+1. **Enable partition table updates in the running firmware.** Keep the old `disk_kilobytes` value, file system, and partition layout for now. Add `allow_partition_access: true` to the `esphome` platform in the existing `ota` section (do not create a second `ota` key, and retain existing options, including the password if configured):
+
+   ```yaml
+   ota:
+     - platform: esphome
+       allow_partition_access: true
+   ```
+
+   Build and install this preparatory firmware using a regular OTA update (or USB):
+
+   ```sh
+   esphome run your_device.yaml
+   ```
+
+   Select the device's network address when prompted. Wait for it to reboot and verify that ESPHome is reachable over the network again. If the running firmware already contains `allow_partition_access: true`, this preparatory step can be skipped. Editing YAML alone without installing the preparatory firmware is not sufficient.
+
+2. **Set the new disk size and build the firmware, but do not upload it yet.** For example, when changing from 500 to 1000 KiB, change only the value in the existing `httpfs` section:
+
+   ```yaml
+   httpfs:
+     id: disk
+     disk_kilobytes: 1000
+   ```
+
+   Retain the remaining HTTPFS settings, including `filesystem` for Arduino; keep `allow_partition_access: true` for now. If using a custom CSV, change the relevant partition in the CSV instead of setting `disk_kilobytes`.
+
+   ```sh
+   esphome config your_device.yaml
+   esphome compile your_device.yaml
+   ```
+
+   Inspect the final `partitions.csv` printed during the build: the `httpfs` label, file system subtype, partition size (for 1000 KiB: 1024000 bytes, `0xFA000`), partition addresses, and sizes of both OTA application partitions. Increasing storage reduces space available for applications. The new firmware must fit in the target OTA partition, and the new layout must be compatible with the running application. If in doubt, use USB. Do not proceed if the build fails.
+
+3. **Write the new partition table using a separate ESPHome command.** The table from the most recent successful build of this YAML is used:
+
+   ```sh
+   esphome upload --partition-table your_device.yaml
+   ```
+
+   If necessary, specify the device's IP address explicitly, for example:
+
+   ```sh
+   esphome upload --partition-table --device 192.168.1.50 your_device.yaml
+   ```
+
+   This command uploads the partition table, not the application. Wait for successful completion and the automatic reboot. If ESPHome rejects the new layout (for example, because of an incompatible running firmware size or location), do not bypass the checks: use USB/UART or a separately prepared compatible migration procedure. If Wi-Fi access is lost after moving NVS, restore connectivity using the method provided by your configuration or via USB.
+
+4. **Install the firmware built for the new layout.** Only after the partition table update succeeds and connectivity is restored, perform a regular OTA upload:
+
+   ```sh
+   esphome upload your_device.yaml
+   ```
+
+   Add `--device 192.168.1.50` if necessary. This uploads the application from the same build as the partition table in the previous step.
+
+5. **Verify storage.** After rebooting, check the ESPHome logs (partition table and mount messages), open `http://IP/files`, and verify that capacity matches the new partition, allowing for file system overhead. In C++, check `storage_ready()`. Recreate the file system if necessary: HTTPFS does not automatically format storage on mount failure. Formatting destroys data; perform it only after verifying the backup and the new layout. With `format_button: true`, the web button is available only for an empty or unmounted disk. Then restore files from the backup and test writing and reading a test file.
+
+6. **Disable partition access.** After verification, remove `allow_partition_access: true` from the YAML (or set it to `false`) and install the firmware normally:
+
+   ```sh
+   esphome run your_device.yaml
+   ```
+
+   This disables further OTA updates of the partition table and bootloader until permission is explicitly enabled again.
+
+### Alternative: full flashing over USB/UART
+
+This method is preferable if ESPHome does not support OTA partition table updates, the new layout is incompatible with the running application, or the device is unreachable over the network. After backing up the data, set the new size, validate the configuration, and build the firmware. Connect the device using a data cable, enter bootloader mode if necessary, and select Install using a serial connection in ESPHome Device Builder. With the ESPHome CLI, for example on Windows:
+
+```sh
+esphome run your_device.yaml --device COM5
+```
+
+On Linux, replace `COM5` with the actual port, for example `/dev/ttyUSB0`. When flashing manually, use the full initial-installation image (`firmware.factory.bin`), not the OTA application image. Full serial flashing writes the new partition table together with the firmware. Erasing all Flash is not a mandatory step; if recovery requires it, be aware that all data and settings will be lost. After booting, perform the checks and any necessary formatting described in step 5.
+
+Further information: [ESPHome CLI](https://esphome.io/guides/cli/), [physical device connection](https://esphome.io/guides/physical_device_connection/).
+
+### File system formatting
 
 To enable formatting through HTTPFS, set `format_button: true`. In both web styles, the button is active only when the disk is empty or unmounted; if files exist or a transfer is in progress, the server rejects the request. When the disk is unmounted, the presence of files is unknown: the dialog warns separately about the risk of data loss. After confirmation, formatting, mounting, and file list refresh are performed. When `false`, the button is absent and POST returns 403.
 
@@ -292,7 +378,7 @@ Open `http://IP/files` and test file listing, upload, download, and deletion wit
 
 If the file system does not mount, check the ESPHome log, the partition label and subtype, and whether the selected file system matches the Flash layout. HTTPFS does not automatically format storage on mount failure. For C++ operations, check `storage_ready()` first.
 
-Do not format production storage or change the partition table without a backup. Verify layout changes on a separate board; when switching to a new partition table, use USB flashing.
+Do not format production storage or change the partition table without a backup. Verify layout changes on a separate board; use the standard OTA partition table update or full USB/UART flashing as described under “Flash partitions and formatting”.
 
 ## Limitations
 
