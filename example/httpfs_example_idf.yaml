@@ -1,19 +1,19 @@
-# Пример HTTPFS для ESPHome 2026.10.2.
-# Работает ТОЛЬКО НА ESP32. Для ESP-IDF файловая система SPIFFS выбирается автоматически.
+# Пример HTTPFS для ESPHome 2026.10.2 (ESP32).
 substitutions:
   devicename: httpfs-idf
 
 external_components:
   - source:
       type: local
-      path: my_components
+      path: ../my_components  # YAML находится в каталоге example
+      # Если YAML перенесён в корень рядом с my_components: path: my_components
     components: [httpfs]
 
 esp32:
   board: esp32dev
-  flash_size: 4MB #<<<<<<<<< эту настройку использует компонент httpfs
+  flash_size: 4MB
   framework:
-    type: esp-idf #<<<<<<<<< ESP-IDF: только SPIFFS
+    type: esp-idf
 
 esphome:
   name: ${devicename}
@@ -32,23 +32,32 @@ wifi:
 
 web_server:
   port: 80
-  # auth: basic #or digest #<<<<<<<<< эти настройки может использовать компонент httpfs
+  # auth:
   #   username: !secret web_user
   #   password: !secret web_pass
 
 httpfs:
   id: http_fs_id
-  # filesystem: spiffs   # для ESP-IDF необязательно: по умолчанию SPIFFS
-  disk_kilobytes: 1500   # желаемый размер диска
-  # auth:                 # авторизация для входа в веб-интерфейс управления файлами (http://ip/files/)
-  #   username: "USER"   # если требуется установка пароля/логина, а в web_server таких установок нет
-  #   password: "PASSWORD" # если не задать логин и пароль, настройки будут аналогичны компоненту web_server
-  # web_auth: false       # при наличии аутентификации в web_server делает доступ к файловому серверу беспарольным
-  # ext_http_report: false # отключить текстовую расшифровку ошибок в веб-интерфейсе (небольшое уменьшение размера прошивки)
+  # filesystem: spiffs  # ESP-IDF: только SPIFFS, выбирается автоматически
+  disk_kilobytes: 500  # минимум 4 КиБ, округление вверх до 4 КиБ
+  # Не сочетать disk_kilobytes с собственным esp32.partitions CSV.
+  language: RU          # EN (по умолчанию), RU или код добавленного языка
+  web_style: esphome    # small (по умолчанию) или esphome
+  storage_icon: true    # по умолчанию false
+  format_button: false  # true: кнопка для пустого или несмонтированного диска
+  refresh_interval: 10s # 0s..1h; 0s отключает автоопрос
+  # auth:               # отдельные учётные данные, только без web_server.auth
+  #   username: "USER"
+  #   password: "PASSWORD"
+  # web_auth: false     # отключить авторизацию HTTPFS; не сочетать с httpfs.auth
+  # web_auth: true      # требует web_server.auth; без параметра наследуется web_server.auth
+  # ext_http_report: false # отключить текстовую расшифровку ошибок
 
-button:  # если нужно форматирование (удаляет все файлы!)
-  - platform: template
-    name: Format Storage
-    on_press:
-      - lambda: |-
-          id(http_fs_id).storFormat();
+# Необязательная отдельная кнопка ESPHome.
+# ВНИМАНИЕ: прямой вызов storFormat() удаляет все файлы.
+# button:
+#   - platform: template
+#     name: Format Storage
+#     on_press:
+#       - lambda: |-
+#           id(http_fs_id).storFormat();
