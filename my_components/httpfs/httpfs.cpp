@@ -1,4 +1,7 @@
 #include <cinttypes>
+#include <cstring>
+#include <algorithm>
+#include "esphome/core/hal.h"
 #include <esp_task_wdt.h>
 #include "esphome/core/log.h"
 #include "esphome/core/helpers.h"
@@ -9,6 +12,7 @@
 #include "esphome/core/util.h"
 
 #include "httpfs.h"
+#include "pages.h"
 
 namespace esphome {
 namespace httpfs {
@@ -22,40 +26,64 @@ namespace httpfs {
    #define RESAON(x)
 #endif
 
-#include "pages.h"
+#define HTTPFS_STRINGIFY_REFRESH(x) STRINGIFY(x)
+#ifndef HTTPFS_REFRESH_MS
+#define HTTPFS_REFRESH_MS 5000
+#endif
 
-constexpr static size_t SEND_CHUNK_SIZE = 0x400;
-constexpr static size_t LOAD_CHUNK_SIZE = 0x400;
+constexpr static size_t SEND_CHUNK_SIZE = 0x1000;
+constexpr static size_t LOAD_CHUNK_SIZE = 0x1000;
 
 void Httpfs::addPairJson(const char* key, const char* val, PlatformString* buff){
-   *buff=*buff+"\""+key+"\":\""+val+"\"";
+  *buff += "\""; *buff += key; *buff += "\":\"";
+  for (const unsigned char *c = reinterpret_cast<const unsigned char *>(val); *c; ++c) {
+    if (*c == '\"' || *c == '\\') { *buff += '\\'; *buff += static_cast<char>(*c); }
+    else if (*c < 32) { char esc[7]; snprintf(esc, sizeof(esc), "\\u%04x", static_cast<unsigned>(*c)); *buff += esc; }
+    else *buff += static_cast<char>(*c);
+  }
+  *buff += "\"";
 }
 
+// Rebuild only after a committed filesystem change.
 void Httpfs::refreshJson(){
-  if(_FS.exists(this->tempFileName)){ 
-     _FS.remove(this->tempFileName);
-  }
-  jsData="{";
-  this->addPairJson("t", (to_string(_FS.totalBytes())).c_str(), &jsData);
-  jsData=jsData+",";
-  this->addPairJson("u", (to_string(_FS.usedBytes())).c_str(), &jsData);
-  jsData=jsData+",\"f\":[";
-  HttpfsFile root = _FS.open("/");
-  HttpfsFile file = root.openNextFile();
-  
-  for(uint8_t i=0; file; i=1){
-    if(!file.isDirectory()){
-        if(i>0) jsData = jsData+",";
-        jsData = jsData+"{";
-        this->addPairJson("n", file.name(), &jsData);
-        jsData = jsData+",";
-        this->addPairJson("s", (to_string(file.size())).c_str(), &jsData);
-        jsData = jsData+"}";
+  const auto rev = revision_.load();
+  jsData = "{";
+  // Используем дружественное имя устройства, как на основной странице ESPHome.
+  const auto &device_name = App.get_friendly_name().empty() ? App.get_name() : App.get_friendly_name();
+  addPairJson("device_name", device_name.c_str(), &jsData);
+  jsData += ",";
+  addPairJson("t", to_string(storage_total_bytes()).c_str(), &jsData);
+  jsData += ",";
+  addPairJson("u", to_string(storage_used_bytes()).c_str(), &jsData);
+  jsData += storage_ready_ ? ",\"ready\":true" : ",\"ready\":false";
+#ifdef HTTPFS_FORMAT_BUTTON
+  jsData += format_allowed_() ? ",\"format\":true" : ",\"format\":false";
+#endif
+  jsData += ",\"f\":[";
+  bool first = true;
+  if (storage_ready_) {
+    auto root = _FS.open("/");
+    if (root && root.isDirectory()) {
+      for (auto file = root.openNextFile(); file; file = root.openNextFile()) {
+        std::string name = file.name();
+        if (!name.empty() && name[0] == '/') name.erase(0, 1);
+        if (!file.isDirectory() && name != "temp.tmp") {
+          if (!first) jsData += ",";
+          first = false;
+          jsData += "{";
+          addPairJson("n", name.c_str(), &jsData);
+          jsData += ",";
+          addPairJson("s", to_string(file.size()).c_str(), &jsData);
+          jsData += "}";
+        }
+        file.close();
+      }
+      root.close();
     }
-    file = root.openNextFile();
   }
-  jsData=jsData+"]}";
-  ESP_LOGV(TAG,"Refresh JSON: %s", jsData.c_str());
+  jsData += "]}";
+  cached_revision_ = rev;
+  ESP_LOGV(TAG, "Refresh JSON: %s", jsData.c_str());
 }
 
 void Httpfs::dump_config() {
@@ -75,13 +103,13 @@ void Httpfs::dump_config() {
 
 void Httpfs::setup() {
 
-  storage_ready_ = _FS.begin();
+  storage_ready_ = mount_storage_();
   if(!storage_ready_){
-     ESP_LOGE(TAG,"An Err has occurred while mounting storage, start format...");
-     this->storFormat();
+     ESP_LOGE(TAG,"Storage mount failed; manual format may be required");
   } 
  
   ESP_LOGV(TAG, "Setting up Httpfs handler...");
+  if (storage_ready_ && _FS.exists(tempFileName) && _FS.remove(tempFileName)) ++revision_;
   this->refreshJson();
   this->base_->init();
   this->base_->add_handler(this);
@@ -121,15 +149,31 @@ PlatformString Httpfs::mime_type(const PlatformString &file){
   return "application/octet-stream";
 }
 
+bool Httpfs::format_allowed_() {
+  if (upCont || downCont) return false;
+  if (!storage_ready_) return true;
+#ifdef HTTPFS_USE_ESP_IDF
+  return _FS.empty_checked();
+#else
+  auto root = _FS.open("/");
+  if (!root || !root.isDirectory()) return false;
+  auto entry = root.openNextFile();
+  bool empty = !entry;
+  entry.close();
+  root.close();
+  return empty;
+#endif
+}
+
 bool Httpfs::canHandle(AsyncWebServerRequest *request) const {
   // В ESPHome 2026.10.2 используем API web_server_idf независимо от фреймворка.
   char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
   std::string url(request->url_to(url_buf).c_str());
 
   if (request->method() == HTTP_GET) {
-     return (url == this->index_url_ || url == this->json_url_ || url.find(this->download_url_)==0);
+     return (url == this->index_url_ || url == this->json_url_ || url == "/files/rev" || url.find(this->download_url_)==0);
   } else if(request->method() == HTTP_POST) {
-     return (url == this->upload_url_ || url.find(this->delete_url_)==0);
+     return (url == this->upload_url_ || url == "/files/cancel" || url == "/files/format" || url.find(this->delete_url_)==0);
   }
   return false;
 }
@@ -150,7 +194,7 @@ void Httpfs::destroyUploadContent(){
       delete this->upCont;
       this->upCont=nullptr;
    }
-   this->refreshJson();
+   if (storage_ready_ && _FS.exists(tempFileName) && _FS.remove(tempFileName)) ++revision_;
 }
 
 void Httpfs::destroyDownloadContent(){
@@ -182,6 +226,7 @@ size_t Httpfs::initUploadContent(const PlatformString &input){
          if(this->upCont){
             in++;
             this->upCont->fileSize=std::stoi(in);
+            this->upCont->started_ms = millis();
             in=strchr(in,'/');
             if(in && this->upCont->fileSize){
                ret=strlen(in);
@@ -237,26 +282,29 @@ size_t Httpfs::initUploadContent(const PlatformString &input){
 }
 
 // сохранение данных в файл
-bool Httpfs::saveUploadData(uint8_t* data, uint16_t index, uint16_t len){
-  if(this->upCont){
-     this->upCont->received+=len;
-     for(uint16_t i=0; i<len; i++){
-        this->upCont->blobBuffer[this->upCont->buffCounter++]=data[i];
-        if(this->upCont->buffCounter==LOAD_CHUNK_SIZE){ // буффер накоплен
-           this->upCont->file.write(this->upCont->blobBuffer,this->upCont->buffCounter);
-           this->upCont->buffCounter=0;
-           ESP_LOGV(TAG,"Blob store for %s approx. %d bytes", this->upCont->fileName, this->upCont->received);
-        }
-     }
-     if(this->upCont->received==this->upCont->fileSize){ // конец записи файла
-         this->upCont->file.write(this->upCont->blobBuffer,this->upCont->buffCounter);
-         this->upCont->file.close();
-         ESP_LOGD(TAG,"Final store for %s size %d bytes", this->upCont->fileName, this->upCont->received);
-     }
-     return true;
-   }
-   RESAON("Receiving process (" TOSTRING(__LINE__) ")");
-   return false;   
+bool Httpfs::saveUploadData(uint8_t* data, size_t index, size_t len){
+  auto *u = this->upCont;
+  if (!u || !u->file || u->received > u->fileSize || len > u->fileSize - u->received) {
+    RESAON("Invalid upload length");
+    return false;
+  }
+  while (len) {
+    const size_t n = std::min(len, LOAD_CHUNK_SIZE - u->buffCounter);
+    memcpy(u->blobBuffer + u->buffCounter, data, n);
+    u->buffCounter += n;
+    u->received += n;
+    data += n;
+    len -= n;
+    if (u->buffCounter == LOAD_CHUNK_SIZE || u->received == u->fileSize) {
+      if (u->file.write(u->blobBuffer, u->buffCounter) != u->buffCounter) {
+        RESAON("File write failed");
+        return false;
+      }
+      u->buffCounter = 0;
+    }
+  }
+  if (u->received == u->fileSize) u->file.close();
+  return true;
 }
 
 void Httpfs::handleUpload(AsyncWebServerRequest *request, const PlatformString &filename, size_t index, uint8_t *data, size_t len, bool final){
@@ -297,10 +345,13 @@ void Httpfs::handleUpload(AsyncWebServerRequest *request, const PlatformString &
               file.close();
               if(this->upCont->fileSize==fileSize){
                  if(_FS.exists(this->upCont->fileName)){ 
-                    _FS.remove(this->upCont->fileName);
+                    if (_FS.remove(this->upCont->fileName)) ++revision_;
                  }
-                 uint32_t res=_FS.rename(this->tempFileName,this->upCont->fileName);
-                 ESP_LOGD(TAG,"Save file %s , size: %d OK", this->upCont->fileName, fileSize);
+                 bool res=_FS.rename(this->tempFileName,this->upCont->fileName);
+                 if (!res) { this->destroyUploadContent(); request->send(500, "text/plain", "Rename failed"); return; }
+                 const uint32_t elapsed = millis() - this->upCont->started_ms;
+                 ESP_LOGI(TAG, "Upload: %s, %u bytes, %u POST blocks, %" PRIu32 " ms, %.1f KiB/s", this->upCont->fileName, (unsigned) fileSize, (unsigned) (this->upCont->blobIndex + 1), elapsed, elapsed ? (1000.0 * fileSize / 1024.0 / elapsed) : 0.0);
+                 ++revision_;
                  this->destroyUploadContent();
                  RESAON("File OK (" TOSTRING(__LINE__) ")");
                  this->httpError=200;
@@ -338,10 +389,7 @@ void Httpfs::handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t le
 
 bool Httpfs::sendDownloadData(){
    if(this->downCont){
-      uint16_t i=0;
-      for(; i<SEND_CHUNK_SIZE && this->downCont->file.available();i++){
-         this->downCont->sendBuff[i]=this->downCont->file.read();   
-      }
+      size_t i=this->downCont->file.read(reinterpret_cast<uint8_t *>(this->downCont->sendBuff), SEND_CHUNK_SIZE);
       if(httpd_resp_send_chunk(*(this->downCont->request), this->downCont->sendBuff, i)==ESP_OK){
          this->downCont->chunkCounter++;
          ESP_LOGV(TAG,"Send chunk %d, size %d",this->downCont->chunkCounter, i);
@@ -438,21 +486,40 @@ void Httpfs::handleRequest(AsyncWebServerRequest *request) {
   if (url==this->index_url_){
      this->httpError=200;
      response = request->beginResponse(200, "text/html", INDEX_GZ, sizeof(INDEX_GZ));
-     response->addHeader("Cache-Control","max-age=86400");
+     response->addHeader("Cache-Control","no-cache");
+     response->addHeader("X-HTTPFS-Refresh", HTTPFS_STRINGIFY_REFRESH(HTTPFS_REFRESH_MS));
      response->addHeader("Content-Encoding", "gzip"); 
      // ВНИМАНИЕ ДЛЯ ОТЛАДКИ, потом "max-age=86400"
      //response = request->beginResponse(200, this->"text/html", INDEX_HTML);
      //response->addHeader("Cache-Control","max-age=0"); // ВНИМАНИЕ ДЛЯ ОТЛАДКИ, потом "max-age=86400"
   } else if(url==this->json_url_){ // отправка списка файлов
+     if (cached_revision_ != revision_.load() && !upCont) this->refreshJson();
      this->httpError=200;
      response = request->beginResponse(200, "application/json", jsData);
+     response->addHeader("X-HTTPFS-Revision", to_string(cached_revision_).c_str());
+     response->addHeader("X-HTTPFS-Refresh", HTTPFS_STRINGIFY_REFRESH(HTTPFS_REFRESH_MS));
      response->addHeader("Cache-Control","no-cache"); //не кешируем
+  } else if(url=="/files/rev"){
+     response = request->beginResponse(200, "text/plain", to_string(revision_.load()));
+     response->addHeader("Cache-Control", "no-store");
+  } else if(url=="/files/format"){
+#ifdef HTTPFS_FORMAT_BUTTON
+     if (!format_allowed_()) { request->send(409, "text/plain", "Format blocked"); return; }
+     bool ok = storFormat();
+     request->send(ok ? 200 : 500, "text/plain", ok ? "OK" : "Format failed");
+#else
+     request->send(403, "text/plain", "Format disabled");
+#endif
+     return;
+  } else if(url=="/files/cancel"){
+     this->destroyUploadContent();
+     request->send(200, "text/plain", "Cancelled"); return;
   } else if(url.find(this->delete_url_)==0){ // запроос на удаление
      PlatformString fileName = url.substr(strlen(this->delete_url_));
      const char* fName=fileName.c_str();
      if(_FS.exists(fName)){
-        _FS.remove(fName);
-        this->refreshJson();
+        if (!_FS.remove(fName)) { request->send(500, "text/plain", "Delete failed"); return; }
+        ++revision_;
         ESP_LOGD(TAG,"Delete file %s",fName);
         this->httpError=200;
         RESAON("Delete success (" TOSTRING(__LINE__) ")");        

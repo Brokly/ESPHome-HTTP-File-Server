@@ -1,4 +1,8 @@
+from .localization import read_languages, generate
 from pathlib import Path
+from functools import wraps
+import csv
+import io
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import esp32, web_server_base
@@ -17,7 +21,6 @@ from esphome.components.esp32.const import (
 )
 from esphome.components.web_server_base import CONF_WEB_SERVER_BASE_ID
 from esphome.core import CORE
-from esphome.helpers import write_file_if_changed
 
 from esphome.const import (
    CONF_ID,
@@ -30,7 +33,6 @@ from esphome.const import (
 import esphome.final_validate as fv
 from esphome.types import ConfigType
 
-PARTITIONS_FILENAME = f"{esp32.CONF_PARTITIONS}_gen.csv"
 PARTITIONS_USER_FILENAME = "partitions.csv"
 CONF_DISK_SIZE = "disk_kilobytes"
 CONF_WEB_AUTH = "web_auth"
@@ -56,7 +58,22 @@ OPTIONS_FS = {
     CONF_LITTLEFS: 0,
     CONF_SPIFFS: 1,
     CONF_FFAT: 2,
+    "FAT": 2,  # YAML alias for the existing FFat driver
 }
+
+# HTTPFS uses one stable label; the subtype identifies the filesystem.
+# Keep the deployed SPIFFS label and use it for new automatic layouts.
+FS_PARTITIONS = {
+    CONF_SPIFFS: ("httpfs", "spiffs"),
+    CONF_FFAT: ("httpfs", "fat"),
+    CONF_LITTLEFS: ("httpfs", "littlefs"),
+}
+
+def filesystem_partition(config):
+    for filesystem, partition in FS_PARTITIONS.items():
+        if fs_is(config, filesystem):
+            return partition
+    raise cv.Invalid("Unknown HTTPFS filesystem")
 
 httpfs_ns = cg.esphome_ns.namespace("httpfs")
 Httpfs = httpfs_ns.class_("Httpfs", cg.Component)
@@ -83,7 +100,7 @@ def is_idf_framework():
 def fs_is(config, name):
     """Accept both the enum value and its YAML spelling."""
     value = config[CONF_FILE_SYSTEM]
-    return value == OPTIONS_FS[name] or (isinstance(value, str) and value.upper() == name)
+    return value == OPTIONS_FS[name] or (isinstance(value, str) and OPTIONS_FS.get(value.upper()) == OPTIONS_FS[name])
 
 def validate_fs(config):
     require_vfs_dir()
@@ -93,6 +110,51 @@ def validate_fs(config):
        require_fatfs()
     return config
 
+def install_partition_report():
+    # The ESP32 writer invokes copy_files after all codegen jobs have run.
+    # Read its actual output; no partition calculation or CSV changes here.
+    original = esp32.copy_files
+    if getattr(original, "_httpfs_report", False):
+        return
+
+    @wraps(original)
+    def report(*args, **kwargs):
+        result = original(*args, **kwargs)
+        path = Path(CORE.relative_build_path("partitions.csv"))
+        if not path.is_file():
+            print(f"HTTPFS: partition CSV not found: {path}", flush=True)
+            return result
+        content = path.read_text(encoding="utf-8-sig")
+        print(f"\nHTTPFS: final partition table ({path}):\n{content}", flush=True)
+        def size_bytes(value):
+            value = value.strip().upper()
+            if value.endswith("K"):
+                return int(value[:-1], 0) * 1024
+            if value.endswith("M"):
+                return int(value[:-1], 0) * 1024 * 1024
+            return int(value, 0)
+        for row in csv.reader(io.StringIO(content), skipinitialspace=True):
+            if len(row) >= 5 and not row[0].lstrip().startswith("#"):
+                if row[1].strip() == "app" or row[0].strip() in ("httpfs", "spiffs", "ffat", "fat", "littlefs") or (row[1].strip().lower() in ("data", "0x01", "0x1", "1") and row[2].strip().lower() in ("spiffs", "fat", "littlefs", "0x81", "0x82", "0x83", "129", "130", "131")):
+                    try:
+                        print(f"  {row[0].strip()}: {size_bytes(row[4])} bytes", flush=True)
+                    except ValueError:
+                        pass
+        return result
+
+    report._httpfs_report = True
+    esp32.copy_files = report
+
+def validate_language(value):
+    code = cv.string_strict(value).strip().upper()
+    try:
+        languages = read_languages()
+    except (ValueError, OSError) as exc:
+        raise cv.Invalid(str(exc)) from exc
+    if code not in languages:
+        raise cv.Invalid(f"Unknown HTTPFS language {code}; available: {', '.join(languages)}")
+    return code
+
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
@@ -101,9 +163,14 @@ CONFIG_SCHEMA = cv.All(
                 web_server_base.WebServerBase
             ),
             cv.Optional(CONF_FILE_SYSTEM): cv.enum(OPTIONS_FS, upper=True),
-            cv.Optional(CONF_DISK_SIZE): cv.uint32_t,
+            cv.Optional(CONF_DISK_SIZE): cv.All(cv.uint32_t, cv.Range(min=4)),
             cv.Optional(CONF_WEB_AUTH): cv.boolean,
             cv.Optional(CONF_HTTP_REPORT, default = True): cv.boolean,
+            cv.Optional("language", default="EN"): validate_language,
+            cv.Optional("storage_icon", default=False): cv.boolean,
+            cv.Optional("format_button", default=False): cv.boolean,
+            cv.Optional("web_style", default="small"): cv.one_of("small", "esphome", lower=True),
+            cv.Optional("refresh_interval", default="10s"): cv.All(cv.time_period_microseconds, lambda v: v if 0 <= v.total_milliseconds <= 3600000 else (_ for _ in ()).throw(cv.Invalid("refresh_interval must be 0s..1h"))),
             cv.Optional(CONF_AUTH): cv.Schema(
                 {
                     cv.Required(CONF_USERNAME): cv.All(
@@ -141,6 +208,15 @@ def _final_validate(config: ConfigType) -> ConfigType:
     if framework == "esp-idf" and not fs_is(config, CONF_SPIFFS):
         raise cv.Invalid("ESP-IDF supports SPIFFS only")
 
+    if CONF_DISK_SIZE in config:
+        esp_conf = full_config["esp32"]
+        if isinstance(esp_conf.get(esp32.CONF_PARTITIONS), str):
+            raise cv.Invalid("httpfs.disk_kilobytes cannot be combined with esp32.partitions CSV; omit disk_kilobytes to use the CSV")
+        flash = int(str(CORE.data[KEY_ESP32][KEY_FLASH_SIZE]).removesuffix("MB")) * 1024 * 1024
+        size = (int(config[CONF_DISK_SIZE]) * 1024 + 4095) & ~4095
+        if size + 0x80000 + 2 * 0x80000 > flash:
+            raise cv.Invalid("HTTPFS disk is too large for configured flash and two 512 KiB OTA apps")
+
     web_conf = full_config.get("web_server")
     web_auth = web_conf.get("auth") if web_conf is not None else None
 
@@ -157,9 +233,17 @@ FINAL_VALIDATE_SCHEMA = _final_validate
 
 async def to_code(config):
 
+    install_partition_report()
     paren = await cg.get_variable(config[CONF_WEB_SERVER_BASE_ID])
     var = cg.new_Pvariable(config[CONF_ID], paren)
     await cg.register_component(var, config)
+    cg.add_define("HTTPFS_REFRESH_MS", int(config["refresh_interval"].total_milliseconds))
+    page = config["web_style"].upper() + ("_ICON" if config["storage_icon"] else "")
+    cg.add_define("HTTPFS_PAGE_" + page)
+    if config["format_button"]:
+        cg.add_define("HTTPFS_FORMAT_BUTTON")
+    generate()
+    cg.add_define("HTTPFS_LANG_" + config["language"])
     if is_idf_framework():
         cg.add_define("HTTPFS_USE_ESP_IDF")
         include_builtin_idf_component("spiffs")
@@ -167,49 +251,16 @@ async def to_code(config):
         cg.add_library("FS", None)
 
     if CONF_DISK_SIZE in config:
-      
-       disk_size=int(config[CONF_DISK_SIZE])*0x400
-       mem_size=0
-       flashsize=CORE.data[KEY_ESP32][KEY_FLASH_SIZE]
-       for ch in flashsize: 
-          if ch.isdigit(): mem_size=(mem_size * 10) + int(ch)
-       mem_size=mem_size*0x100000
-       mem_size=mem_size-0x9000-0x5000-0x2000-0x1000
-       if disk_size>mem_size: disk_size=mem_size
-       disk_size=mem_size-disk_size
-       app_size=round(disk_size/0x20000)*0x10000
-       if app_size<0x80000:
-          raise cv.Invalid(f"\033[31mThe requested disk size is too large")
-
-       disk_size=mem_size-app_size-app_size
-       output  = f"# Name,     Type,   SubType,    Offset,         Size,       Flags\n"
-       output += f"nvs,        data,   nvs,        0x9000,         0x5000,\n"
-       output += f"otadata,    data,   ota,        0xE000,         0x2000,\n"
-       output += f"app0,       app,    ota_0,      0x10000,        "+hex(app_size)+",\n"
-       output += f"app1,       app,    ota_1,      ,               "+hex(app_size)+",\n"
-       output += f"eeprom,     data,   0x99,       ,               0x1000,\n"
-       if fs_is(config, CONF_FFAT) :
-          output += f"ffat,       data,   fat,        ,               "
-       else: 
-          output += f"spiffs,     data,   spiffs,     ,               "
-       output += hex(disk_size) + ",\n"
-       
-       part = PARTITIONS_FILENAME
-       part_file=CORE.relative_build_path(part)
-       write_file_if_changed(part_file, output)
-       cg.add_platformio_option("board_build.partitions", part)
-       print(f"\n\033[32mAutomatically generated partition table:\n")
-       print(f"Flash for APP: {app_size} bytes , Disk size: {disk_size} bytes\n")
-       print(output)
-
+        size = (int(config[CONF_DISK_SIZE]) * 1024 + 4095) & ~4095
+        label, subtype = filesystem_partition(config)
+        esp32.add_partition(label, "data", subtype, size)
+        cg.add_define("HTTPFS_PARTITION_LABEL", cg.RawExpression(f'"{label}"'))
+        print(f"HTTPFS: flash={CORE.data[KEY_ESP32][KEY_FLASH_SIZE]}, partition={label}, subtype={subtype}, size={size} bytes")
     else:
-    
-       part = PARTITIONS_USER_FILENAME
-       partitions_path = Path(__file__).parent / part
-       if partitions_path.exists():
-          add_extra_build_file(part, partitions_path)
-          cg.add_platformio_option("board_build.partitions", part)
-          print(f"\n\033[32mUse user partition table\n")
+        # Preserve explicit ESP32 CSV configuration; support legacy local CSV.
+        partitions_path = Path(__file__).parent / PARTITIONS_USER_FILENAME
+        if partitions_path.exists() and not (CORE.config or {}).get("esp32", {}).get(esp32.CONF_PARTITIONS):
+            add_extra_build_file(PARTITIONS_USER_FILENAME, partitions_path)
 
     if fs_is(config, CONF_LITTLEFS) and not is_idf_framework():
        cg.add_library("LittleFS", None)
