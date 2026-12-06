@@ -1,8 +1,0 @@
-small EN: 12602 -> 12021 -> 3954 bytes
-small RU: 13943 -> 13362 -> 4380 bytes
-small_icon EN: 13309 -> 12728 -> 4257 bytes
-small_icon RU: 14650 -> 14069 -> 4681 bytes
-esphome EN: 27036 -> 25628 -> 7862 bytes
-esphome RU: 28571 -> 27163 -> 8348 bytes
-esphome_icon EN: 27743 -> 26335 -> 8143 bytes
-esphome_icon RU: 29278 -> 27870 -> 8638 bytes
